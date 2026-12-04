@@ -79,6 +79,32 @@ function hashToken(value) {
   return crypto.createHash('sha256').update(value).digest('hex');
 }
 
+// Istunnot: jokainen kirjautuminen saa oman tokenin, joten samalla tunnuksella voi olla
+// useita yhtäaikaisia kirjautumisia. Token on voimassa 6 kk kirjautumisesta.
+const SESSION_MAX_AGE_MS = 6 * 30 * 24 * 60 * 60 * 1000;
+
+async function initSessions() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS sessions (
+      token_hash CHAR(64) NOT NULL PRIMARY KEY,
+      username VARCHAR(255) NOT NULL,
+      created_at DATETIME NOT NULL,
+      INDEX idx_sessions_username (username)
+    )`);
+  // Ensimmäisellä käynnistyksellä siirretään users-taulun tokenit istunnoiksi, ettei kukaan
+  // joudu kirjautumaan uudelleen päivityksen takia
+  const [[{ n }]] = await pool.query('SELECT COUNT(*) AS n FROM sessions');
+  if (n === 0) await pool.query(`
+    INSERT IGNORE INTO sessions (token_hash, username, created_at)
+    SELECT token, username, valid_login FROM users
+    WHERE token IS NOT NULL AND CHAR_LENGTH(token) = 64 AND valid_login IS NOT NULL`);
+  await purgeExpiredSessions();
+}
+
+async function purgeExpiredSessions() {
+  await pool.query('DELETE FROM sessions WHERE created_at < NOW() - INTERVAL 6 MONTH');
+}
+
 // Middleware apitokenin tarkistukseen
 async function requireApiToken(req, res, next) {
   const authHeader = req.headers['authorization'];
@@ -91,17 +117,11 @@ async function requireApiToken(req, res, next) {
     return res.status(401).json({ error: 'Invalid or missing API token' });
   }
   try {
-    const [rows] = await pool.query('SELECT valid_login FROM users WHERE token = ?', [hashToken(userToken)]);
+    const [rows] = await pool.query('SELECT created_at FROM sessions WHERE token_hash = ?', [hashToken(userToken)]);
     if (rows.length === 0) {
       return res.status(401).json({ error: 'Invalid or missing API token' });
     }
-    // Tarkista valid_login
-    const validLogin = rows[0].valid_login;
-    const now = new Date();
-    const validDate = new Date(validLogin);
-    // 6kk = 6*30*24*60*60*1000 ms
-    const sixMonthsMs = 6 * 30 * 24 * 60 * 60 * 1000;
-    if (now - validDate > sixMonthsMs) {
+    if (Date.now() - new Date(rows[0].created_at) > SESSION_MAX_AGE_MS) {
       return res.status(401).json({ error: 'Token expired' });
     }
     next();
@@ -164,9 +184,9 @@ app.post('/login', async (req, res) => {
       return res.status(401).json({ error: 'Invalid username or password' });
     }
     loginFailures.delete(ip);
-    // Uusi token jokaisella kirjautumisella, kantaan vain tiiviste
+    // Uusi istunto jokaisella kirjautumisella (aiemmat jäävät voimaan), kantaan vain tiiviste
     const token = crypto.randomBytes(32).toString('hex');
-    await pool.query('UPDATE users SET token = ?, valid_login = NOW() WHERE username = ?', [hashToken(token), username]);
+    await pool.query('INSERT INTO sessions (token_hash, username, created_at) VALUES (?, ?, NOW())', [hashToken(token), rows[0].username]);
     return res.status(200).json({ token });
   } catch (err) {
     console.error(err);
@@ -434,11 +454,20 @@ app.use((err, req, res, next) => {
  * Server Activation
  */
 
-app.listen(port, () => {
-  console.log(
-    `fball_backend running, listening to requests on ${process.env.your_backend_url}:${process.env.PORT}`
-  );
-});
+initSessions()
+  .then(() => {
+    app.listen(port, () => {
+      console.log(
+        `fball_backend running, listening to requests on ${process.env.your_backend_url}:${process.env.PORT}`
+      );
+    });
+    // Vanhentuneiden istuntojen siivous kerran vuorokaudessa
+    setInterval(() => purgeExpiredSessions().catch(err => console.error('Session purge failed:', err)), 24 * 60 * 60 * 1000).unref();
+  })
+  .catch(err => {
+    console.error('Session table init failed:', err);
+    process.exit(1);
+  });
 
 const ownClubId = String(getEnvVar('your_club_id', '368'));
 

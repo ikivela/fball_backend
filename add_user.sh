@@ -1,7 +1,7 @@
 #!/bin/bash
 # Lisää käyttäjä tai vaihda olemassa olevan käyttäjän salasana suoraan tietokantaan.
 # Tietokantayhteys luetaan .env-tiedostosta (DB_HOST, DB_USER, DB_PASSWORD, DB_NAME).
-# Salasanan vaihto mitätöi käyttäjän nykyisen tokenin, joten käyttäjän pitää kirjautua uudelleen.
+# Salasanan vaihto kirjaa ulos kaikki käyttäjän istunnot, joten kaikkien pitää kirjautua uudelleen.
 
 cd "$(dirname "$0")" || exit 1
 
@@ -48,7 +48,11 @@ const crypto = require("crypto");
     const [rows] = await conn.query("SELECT username FROM users WHERE username = ?", [username]);
     if (rows.length > 0) {
       await conn.query("UPDATE users SET password = ?, token = ? WHERE username = ?", [hash, lockedToken, username]);
-      console.log("Käyttäjän " + username + " salasana vaihdettu.");
+      // Taulua ei ole, jos backendiä ei ole vielä käynnistetty istuntotuen kanssa
+      await conn.query("DELETE FROM sessions WHERE username = ?", [username]).catch((e) => {
+        if (e.code !== "ER_NO_SUCH_TABLE") throw e;
+      });
+      console.log("Käyttäjän " + username + " salasana vaihdettu, kaikki istunnot kirjattu ulos.");
     } else {
       await conn.query("INSERT INTO users (username, password, token, valid_login) VALUES (?, ?, ?, NOW())", [username, hash, lockedToken]);
       console.log("Käyttäjä " + username + " lisätty.");
