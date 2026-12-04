@@ -101,6 +101,47 @@ async function initSessions() {
   await purgeExpiredSessions();
 }
 
+// Pelaajalistaus tarvitsee player_datasta (keskimäärin ~240 kt/pelaaja, koska mukana on jokaisen
+// ottelun kaikki kentät) vain muutaman kentän. Tietokanta laskee ne valmiiksi generoituun
+// sarakkeeseen aina kun player_data muuttuu, joten listaus ei lue isoa JSONia lainkaan.
+// Otteluista tallennetaan kentittäin rinnakkaiset taulukot (sama järjestys).
+const PLAYER_SUMMARY_EXPR = `IF(player_data IS NULL, NULL, JSON_OBJECT(
+  'gender', JSON_EXTRACT(player_data, '$.gender'),
+  'club_id', JSON_EXTRACT(player_data, '$.club_id'),
+  'club_name', JSON_EXTRACT(player_data, '$.club_name'),
+  'club_abbrevation', JSON_EXTRACT(player_data, '$.club_abbrevation'),
+  'teams', JSON_EXTRACT(player_data, '$.teams'),
+  'match_season_id', JSON_EXTRACT(player_data, '$.matches[*].season_id'),
+  'match_club_A_id', JSON_EXTRACT(player_data, '$.matches[*].club_A_id'),
+  'match_club_B_id', JSON_EXTRACT(player_data, '$.matches[*].club_B_id')
+))`;
+
+async function initPlayerSummary() {
+  const [cols] = await pool.query(
+    `SELECT 1 FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'players' AND COLUMN_NAME = 'player_summary'`);
+  if (cols.length > 0) return;
+  console.log('Lisätään players.player_summary (kertaluonteinen, voi kestää hetken)...');
+  await pool.query(`ALTER TABLE players ADD COLUMN player_summary JSON
+    GENERATED ALWAYS AS (${PLAYER_SUMMARY_EXPR}) STORED`);
+  console.log('players.player_summary lisätty');
+}
+
+// Muuntaa player_summaryn player_datan muotoon niiltä osin kuin pelaajalistaus sitä käyttää
+function summaryToPlayerData(summary) {
+  const seasons = summary.match_season_id || [];
+  const clubsA = summary.match_club_A_id || [];
+  const clubsB = summary.match_club_B_id || [];
+  return {
+    gender: summary.gender,
+    club_id: summary.club_id,
+    club_name: summary.club_name,
+    club_abbrevation: summary.club_abbrevation,
+    teams: summary.teams,
+    matches: seasons.map((season_id, i) => ({ season_id, club_A_id: clubsA[i], club_B_id: clubsB[i] })),
+  };
+}
+
 async function purgeExpiredSessions() {
   await pool.query('DELETE FROM sessions WHERE created_at < NOW() - INTERVAL 6 MONTH');
 }
@@ -454,7 +495,7 @@ app.use((err, req, res, next) => {
  * Server Activation
  */
 
-initSessions()
+Promise.all([initSessions(), initPlayerSummary()])
   .then(() => {
     app.listen(port, () => {
       console.log(
@@ -465,11 +506,15 @@ initSessions()
     setInterval(() => purgeExpiredSessions().catch(err => console.error('Session purge failed:', err)), 24 * 60 * 60 * 1000).unref();
   })
   .catch(err => {
-    console.error('Session table init failed:', err);
+    console.error('Database init failed:', err);
     process.exit(1);
   });
 
 const ownClubId = String(getEnvVar('your_club_id', '368'));
+// Seurat, joiden kanssa on farmisopimus: vain niiden pelaajat merkitään farmipelaajiksi
+const farmClubIds = new Set(
+  String(getEnvVar('farm_club_ids', '')).split(',').map(id => id.trim()).filter(Boolean)
+);
 
 // Kausi muodossa "2026-2027"; uusi kausi alkaa elokuussa
 function seasonId(offset = 0) {
@@ -508,7 +553,7 @@ var getPlayers = async function (birth_year) {
     }
   let players = [];
   let tablename = `players`;
-  let sql = `SELECT player_id, firstname, lastname, birth_year, player_data, last_updated FROM ${tablename}`;
+  let sql = `SELECT player_id, firstname, lastname, birth_year, player_summary, last_updated FROM ${tablename}`;
   const queryParams = [];
   if (birth_year) {
     sql += ` WHERE birth_year = ?`;
@@ -522,14 +567,17 @@ var getPlayers = async function (birth_year) {
       let current_player = null; // null = ei pelaajadataa, tila tuntematon
       let club_name = '';
       let own_club = null; // onko pelaajan (viimeisin) kotiseura oma seura
+      let farm_player = false; // kotiseura farmisopimusseura ja pelaa oman seuran joukkueessa (ei R-edustus)
       let gender = '';
-      if (row.player_data) {
+      if (row.player_summary) {
         try {
-          const pdata = row.player_data;
+          const pdata = summaryToPlayerData(row.player_summary);
           gender = pdata.gender || '';
           current_player = isCurrentClubPlayer(pdata, row.last_updated);
           club_name = pdata.club_abbrevation || pdata.club_name || '';
           own_club = String(pdata.club_id) === ownClubId;
+          farm_player = farmClubIds.has(String(pdata.club_id)) && current_player && Array.isArray(pdata.teams) &&
+            pdata.teams.some(t => String(t.club_id) === ownClubId && t.parallel_representation !== '1');
           // R-edustukset: joukkueet, joissa pelaaja pelaa kotiseuransa ulkopuolella rinnakkaisedustuksella
           if (Array.isArray(pdata.teams)) {
             parallel_representations = pdata.teams
@@ -565,6 +613,7 @@ var getPlayers = async function (birth_year) {
         current_player: current_player,
         club_name: club_name,
         own_club: own_club,
+        farm_player: farm_player,
         last_updated: row.last_updated
       };
     });
