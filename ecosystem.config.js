@@ -28,15 +28,19 @@ module.exports = {
       autorestart: false,
     },
     {
+      // Kaikkien sarjojen taulukot kerran viikossa (ma 04:40) varmistukseksi;
+      // tulosvahti päivittää päättyneiden pelien sarjat heti pelin jälkeen
       name: 'fball_fetch_standings',
       script: 'node src/torneopal_generate_standings.js',
       instances: 1,
       exec_mode: 'fork',
-      cron_restart: '40 21 * * *',
+      cron_restart: '40 4 * * 1',
       watch: false,
       autorestart: false,
     },
      {
+      // Varmistusajo: hakee vain päivän ja edellisen viikon pelit, joilla ei vielä ole tulosta
+      // (tulosvahdilta väliin jääneet). --force hakee myös jo pelatut.
       name: 'fball_todays_games',
       script: 'node src/torneopal_fetch_results.js',
       instances: 1,

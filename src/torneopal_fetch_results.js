@@ -9,7 +9,8 @@ import { fetchMatch, ownTeamPlayers, saveMatchData, seasonYearForDate, ApiKeyErr
 
 dotenv.config();
 consolestamp(console, 'yyyy-mm-dd HH:MM:ss.l');
-const argv = yargs(hideBin(process.argv)).argv
+// Käyttö: node src/torneopal_fetch_results.js [--from_date yyyy-MM-dd] [--force]
+const argv = yargs(hideBin(process.argv)).boolean('force').argv
 
 let globalTeamPlayers = [];
 
@@ -102,14 +103,19 @@ async function fetchStatsDB(from_date) {
   const connection = await pool.getConnection();
   const tablename = `\`${db_year}_games\``;
 
-  // Päivän ottelut sekä edellisten päivien ottelut, joilla ei vielä ole tulosta
-  let sql = `SELECT * FROM ${tablename} WHERE date = ?
-    OR (date >= ? AND date < ? AND (matchdata->>'$.status' IS NULL OR matchdata->>'$.status' <> 'Played'))`;
+  // Päivän ja edellisten RECHECK_DAYS päivän ottelut, joilla ei vielä ole tulosta.
+  // Tulosvahdin (torneopal_watch_results.js) jo hakemia pelejä ei haeta uudelleen;
+  // --force hakee myös päivän jo pelatut ottelut (esim. korjattu pöytäkirja).
+  const notPlayed = `(matchdata->>'$.status' IS NULL OR matchdata->>'$.status' <> 'Played')`;
+  let sql = argv.force
+    ? `SELECT match_id, date FROM ${tablename} WHERE date = ? OR (date >= ? AND date < ? AND ${notPlayed})`
+    : `SELECT match_id, date FROM ${tablename} WHERE date <= ? AND date >= ? AND ${notPlayed}`;
   let games = [];
   try {
     const day = from_date.toFormat('yyyy-MM-dd');
     const recheckFrom = from_date.minus({ days: RECHECK_DAYS }).toFormat('yyyy-MM-dd');
-    const [rows, fields] = await pool.query(sql, [day, recheckFrom, day]);
+    const params = argv.force ? [day, recheckFrom, day] : [day, recheckFrom];
+    const [rows, fields] = await pool.query(sql, params);
     // Lajittelu tehdään täällä: ORDER BY isojen JSON-rivien kanssa ylittää kannan sort-muistin
     games = rows.sort((a, b) => new Date(a.date) - new Date(b.date));
     console.log("Found %s games", games.length);
