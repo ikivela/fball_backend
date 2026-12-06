@@ -46,6 +46,17 @@ module.exports = {
       autorestart: false,
     },
     {
+      // Tulosvahti: hakee pöytäkirjan noin 1,5 h pelin alkamisen jälkeen (ks. src/torneopal_watch_results.js).
+      // Kutsuu apia vain, kun jokin peli on kannan mukaan päättynyt; illan ajo jää varmistukseksi.
+      name: 'fball_watch_results',
+      script: 'node src/torneopal_watch_results.js',
+      instances: 1,
+      exec_mode: 'fork',
+      cron_restart: '*/10 * * * *',
+      watch: false,
+      autorestart: false,
+    },
+    {
       // Kaikkien pelaajien tiedot kerran viikossa (su 04:30), jotta seuraa vaihtaneet
       // tai lopettaneet pelaajat päivittyvät ja last_updated pysyy ajan tasalla
       name: 'fball_update_players',

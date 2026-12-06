@@ -1,5 +1,3 @@
-import axios from 'axios';
-import fs from 'fs';
 import yargs from 'yargs/yargs';
 import { hideBin } from 'yargs/helpers';
 import dotenv from 'dotenv';
@@ -7,6 +5,7 @@ import consolestamp from 'console-stamp';
 import { updatePlayer } from './torneopal_update_players.js';
 import { DateTime } from 'luxon';
 import mysql from 'mysql2/promise';
+import { fetchMatch, ownTeamPlayers, saveMatchData, seasonYearForDate, ApiKeyError } from './torneopal_match.js';
 
 dotenv.config();
 consolestamp(console, 'yyyy-mm-dd HH:MM:ss.l');
@@ -30,11 +29,6 @@ const pool = mysql.createPool({
   keepAliveInitialDelay: 0
 });
 
-// Helper function to validate year/season (must be 4-digit year)
-function validateYear(year) {
-  return /^\d{4}$/.test(year) ? year : null;
-}
-
 // Validate and sanitize environment variables
 function getEnvVar(name, fallback = null, validator = null) {
   let value = process.env[name];
@@ -44,8 +38,6 @@ function getEnvVar(name, fallback = null, validator = null) {
   }
   return value || fallback;
 }
-
-var base_url = 'https://salibandy.api.torneopal.com/taso/rest/';
 
 // Remove default secrets for production safety
 var token = getEnvVar('token', null);
@@ -59,84 +51,36 @@ if (!club_id) {
   process.exit(1);
 }
 
-var basepath = './data/';
-
-function processEmptyToNull(obj) {
-  for (const key in obj) {
-    if (obj.hasOwnProperty(key) && typeof obj[key] === 'string' && obj[key].trim() === '') {
-      obj[key] = null;
-    }
-  }
-}
-
-var saveGames = async function (game, season) {
-  if (!validateYear(season)) {
-    console.error(`Invalid year for table name: ${season}`);
-    process.exit(1);
-  }
+async function saveGames(game, season) {
   const match_id = game.match_id;
-  let game_url = `${base_url}getMatch?match_id=${match_id}&api_key=${token}&club_id=${club_id}`;
   try {
-    // API palauttaa toisinaan vastauksen ilman match-osiota: yritä kerran uudelleen,
-    // ja jos ei vieläkään onnistu, ohita ottelu eikä kaada koko ajoa
-    let stats = null;
-    for (let attempt = 1; attempt <= 2; attempt++) {
-      stats = await axios.get(game_url);
-      if (stats.data == 'Invalid key') throw new Error('Invalid API key');
-      if (stats.data && stats.data.match) break;
-      console.warn(`No match data for game ${match_id} (attempt ${attempt}):`, JSON.stringify(stats.data && stats.data.call ? stats.data.call.status : stats.data).slice(0, 200));
-      if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 5000));
-    }
-    if (!stats.data || !stats.data.match) {
+    const match = await fetchMatch(match_id);
+    if (!match) {
       console.error(`Skipping game ${match_id}: no match data from API`);
       return;
     }
-    // Save to Database
-    const tablename = `\`${season}_games\``;
-    processEmptyToNull(stats.data.match);
-    game = stats.data.match;
-    const matchData = JSON.stringify(stats.data.match);
-    //const matchData = stats.data.match;
-    // Determine 'YourTeamName' teamid from team_A or team_B
-    let your_team_id = null;
-    console.log(`Processing game ${game.match_id}: ${game.team_A_name} vs ${game.team_B_name}`);
-    if (game.team_A_name && game.team_A_name.toLowerCase().includes(process.env.your_team_name.toLowerCase())) {
-      your_team_id = game.team_A_id;
-    } else if (game.team_B_name && game.team_B_name.toLowerCase().includes(process.env.your_team_name.toLowerCase())) {
-      your_team_id = game.team_B_id;
-    }
-    if (your_team_id) {
-      // filter your team players from lineup
-      if (game.lineups && Array.isArray(game.lineups)) {
-        let players = game.lineups.filter(player => player.team_id === your_team_id);
-        // add players to global array, avoiding duplicates
-        globalTeamPlayers = globalTeamPlayers || [];
-        players.forEach(player => {
-          if (!globalTeamPlayers.some(p => p.player_id === player.player_id)) {
-            globalTeamPlayers.push(player);
-          }
-        });
-        console.log(`Found ${players.length} ${process.env.your_team_name} players in game ${game.match_id}`);
-
-      }
+    console.log(`Processing game ${match.match_id}: ${match.team_A_name} vs ${match.team_B_name}`);
+    const players = ownTeamPlayers(match);
+    if (players.length > 0) {
+      // lisätään pelaajat globaaliin listaan ilman duplikaatteja
+      players.forEach(player => {
+        if (!globalTeamPlayers.some(p => p.player_id === player.player_id)) {
+          globalTeamPlayers.push(player);
+        }
+      });
+      console.log(`Found ${players.length} ${process.env.your_team_name} players in game ${match.match_id}`);
     } else {
-      console.log(`${process.env.your_team_name} team not found in game ${game.match_id}`);
+      console.log(`${process.env.your_team_name} team not found in game ${match.match_id}`);
     }
-    // Update your_team_id in the database if not already set
-
-
-    let sql = `UPDATE ${tablename} SET matchdata = CAST(? AS JSON) WHERE match_id = ?`;
-    let values = [matchData, game.match_id];
-    const [rows, fields] = await pool.query(sql, values);
-    if (rows.affectedRows > 0) console.log("Game", game.match_id, "saved to database");
+    if (await saveMatchData(pool, season, match) > 0) console.log("Game", match.match_id, "saved to database");
   } catch (e) {
-    const body = e.response ? JSON.stringify(e.response.data).slice(0, 300) : '';
-    console.error(`Error fetching game ${match_id}:`, e.message, body);
-    if (e.response && e.response.status === 401) {
+    if (e instanceof ApiKeyError) {
       console.error('API key rejected by Torneopal, aborting run. Check the token in .env.');
       await pool.end();
       process.exit(1);
     }
+    const body = e.response ? JSON.stringify(e.response.data).slice(0, 300) : '';
+    console.error(`Error fetching game ${match_id}:`, e.message, body);
   }
 }
 
@@ -153,7 +97,7 @@ async function fetchStatsDB(from_date) {
   }
   console.log(from_date);
   from_date = DateTime.fromFormat(from_date, 'yyyy-MM-dd');
-  const db_year = from_date.month > 6 ? from_date.plus({ years: 1 }).year : from_date.year;
+  const db_year = seasonYearForDate(from_date);
   console.log("Fetching games for date:", from_date.toFormat('yyyy-MM-dd'), "from db_year", db_year);
   const connection = await pool.getConnection();
   const tablename = `\`${db_year}_games\``;

@@ -3,6 +3,7 @@ import fs from 'fs';
 import { DateTime } from 'luxon';
 import dotenv from 'dotenv';
 import mysql from 'mysql2/promise';
+import { fetchAndStoreStandings } from './torneopal_standings.js';
 dotenv.config();
 
 // Ympäristömuuttujat ja apumuuttujat
@@ -149,38 +150,6 @@ async function generateHTMLStandings() {
   }
 }
 
-// Fetch standings from API and save to DB (no file write)
-async function fetchAndStoreStandings(category) {
-  try {
-    let url = `${base_url}/getCategory?competition_id=${category.competition_id}&category_id=${category.category_id}&api_key=${token}`;
-    const response = await axios.get(url);
-   
-    if (response.data.call.status == 'error') {
-      console.error(category.category_id, category.competition_id);
-      console.error(response.data.call.error);
-      return;
-    }
-    console.log(`Storing standings for ${response.data.category.category_name} (${category.category_id})`);
-    const connection = await pool.getConnection();
-    const category_name = response.data.category.category_name;
-    const category_id = response.data.category.category_id;
-    const competition_name = response.data.category.competition_name;
-    await connection.query(
-      `INSERT INTO standings (season, category_id, category_name, competition_name, data)
-   VALUES (?, ?, ?, ?, ?)
-   ON DUPLICATE KEY UPDATE
-     competition_name = VALUES(competition_name),
-     category_name = VALUES(category_name),
-     data = VALUES(data)`,
-      [seasonYear, category_id, category_name, competition_name, JSON.stringify({ groups: response.data.category.groups })]
-    );
-
-    connection.release();
-  } catch (e) {
-    console.error(e.message);
-  }
-}
-
 // Main orchestrator
 async function main() {
 
@@ -197,7 +166,7 @@ async function main() {
   }
   if (categories.length > 0) {
     for (const cat of categories) {
-       await fetchAndStoreStandings(cat);
+       await fetchAndStoreStandings(pool, seasonYear, cat);
     }
   }
 
