@@ -14,9 +14,10 @@ Simple backend for serving floorball games for your own team.
 3. `mkdir data`
 4. `npm install`
 5. `cp .env.example .env` and fill in the database settings, API `token`, club and season
-6. `node src/torneopal_fetch_games.js --all` to fetch the season's games into the database
-7. `./add_user.sh` to add a login user
-8. `pm2 start ecosystem.config.js` to start the API and the scheduled jobs (or only the API: `node src/backend.js`)
+6. `node src/database_init.js` to create the `users`, `players` and `standings` tables (existing tables are left as they are; the other tables are created automatically by the scripts that use them)
+7. `node src/torneopal_fetch_games.js --all` to fetch the season's games into the database
+8. `./add_user.sh` to add a login user
+9. `pm2 start ecosystem.config.js` to start the API and the scheduled jobs (or only the API: `node src/backend.js`)
 
 Docker: `docker compose up -d` runs the same pm2 setup with the settings from `.env`.
 
